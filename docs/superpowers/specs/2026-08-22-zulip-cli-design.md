@@ -60,8 +60,8 @@ src/zulip_cli/
   queries.py      one function per use case; returns plain data
   project.py      message dict -> lean projection, or untouched payload
   render.py       plain data -> human-readable text for the CLI
-  cli.py          typer frontend         (entry point: zc)
-  mcp_server.py   FastMCP stdio frontend (entry point: zc-mcp)
+  cli.py          typer frontend            (entry point: zc)
+  mcp_server.py   MCPServer stdio frontend  (entry point: zc-mcp)
 tests/
 ```
 
@@ -72,9 +72,27 @@ know the name of any use case. `queries.py` sets policy by composing them.
 Packaging: `uv`-managed `pyproject.toml`, two console scripts.
 
 Transport dependency: the official `zulip` PyPI client is used for HTTP transport
-(it is maintained by Zulip and already handles rate limiting and `.zuliprc`
-parsing), with our own typed layer above it. We do not expose its objects past
-`client.py`.
+(maintained by Zulip; provides `.zuliprc` parsing, session reuse, 5xx and
+connection retry, and a `call_endpoint` escape hatch for endpoints it lacks).
+We do not expose its objects past `client.py`.
+
+Verified library behavior, checked by introspecting the installed packages
+(`zulip 0.9.1`, `mcp 2.0.0`) rather than assumed:
+
+- `zulip.Client` **never raises on API errors.** It returns
+  `{"result": "error", "msg": ..., "code": ...}`, or
+  `{"result": "http-error", "status_code": N}` when the body is not JSON.
+  Converting these into typed exceptions is entirely `client.py`'s job.
+- `retry_on_errors=True` covers **only 5xx and connection errors**, with a fixed
+  1-second sleep and at most 10 attempts. **It does not handle 429.** Rate-limit
+  responses fall straight through to the caller, so `client.py` implements
+  `retry-after` handling itself (see Error handling).
+- `mcp.server.fastmcp` **does not exist** in `mcp 2.0.0`; `FastMCP` was replaced.
+  The high-level API is `mcp.server.MCPServer`, with a `@server.tool()`
+  decorator, `add_tool`/`remove_tool`, and `server.run(transport="stdio")`.
+  `remove_tool` is what makes conditional write-tool registration clean.
+
+Pinned floors: `zulip>=0.9.1`, `mcp>=2.0.0`, `typer>=0.27`, `pytest>=9.1`.
 
 ## Surface
 
@@ -138,10 +156,31 @@ Fail loud. Zulip's `msg` string is surfaced verbatim; no error is collapsed into
 an empty result set, because "no messages found" and "your key is invalid" must
 never look alike.
 
+Because the transport client returns error dicts rather than raising,
+`client.py` inspects `result` on every response and raises a typed exception.
+Nothing downstream of `client.py` ever sees a raw error dict.
+
+Error responses always carry a `code` field, so mapping is keyed on `code` and
+never needs the HTTP status (which the transport client discards for JSON
+bodies). Codes observed against the live server:
+
+| Case | `code` | Maps to |
+| --- | --- | --- |
+| Invalid API key | `UNAUTHORIZED` | `AuthError` |
+| Unknown channel in a narrow | `BAD_NARROW` | `QueryError` |
+| Unknown narrow operator | `BAD_NARROW` | `QueryError` |
+| Send to nonexistent channel | `STREAM_DOES_NOT_EXIST` | `NotFoundError` |
+| Rate limited | `RATE_LIMIT_HIT` | retried, then `RateLimitError` |
+
+Any unrecognized `code` raises the base `ZulipError` carrying Zulip's `msg`
+verbatim. Unknown codes are never swallowed.
+
 - Config missing/invalid: exit non-zero with remediation steps.
 - 401: reported as invalid credentials.
 - Missing channel / no permission: Zulip's own message, verbatim.
-- 429: respect `retry-after`, at most 3 bounded retries, then error.
+- 429 (`code == "RATE_LIMIT_HIT"`): sleep for the response's `retry-after`
+  (a float, in seconds), at most 3 bounded retries, then raise. This is our
+  code — the transport client does not do it.
 - MCP path: the above become MCP tool errors, not empty successful responses.
 
 ## Testing
