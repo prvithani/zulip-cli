@@ -1,7 +1,7 @@
 # zulip-cli — Design
 
 Date: 2026-08-22
-Status: approved (design); implementation plan not yet written
+Status: implemented on branch feat/zulip-cli
 
 ## Purpose
 
@@ -116,6 +116,13 @@ rather than rendered HTML.
 Lean projection (default): `id`, `timestamp`, `sender`, `channel`, `topic`,
 `content`. Passing `full=true` returns the untouched Zulip payload, so no field
 is irrecoverably dropped.
+
+Zulip counts `num_before` / `num_after` in addition to the anchor message, so a
+request for N can return N+1 (confirmed live: `--limit 3` returned 4). Results
+are therefore truncated to the requested limit: reading forward keeps the
+earliest N, reading backward keeps the newest N, so "the latest 3" never drops
+the latest message. `resolve_link` splits its window in half either side of the
+anchor so its total also respects the limit.
 
 Paging is never implicit. Every query takes an explicit `limit` (default 50, hard
 cap 200 on the MCP path). Each response carries Zulip's `found_oldest` /
